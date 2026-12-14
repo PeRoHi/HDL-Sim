@@ -1,3 +1,9 @@
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (ch) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+  ));
+}
+
 /**
  * Silos-style top menu bar with hover-to-switch dropdowns.
  */
@@ -143,7 +149,7 @@
         row.className = "menu-item";
         row.dataset.action = key === "projectRecent" ? "project.recent" : "file.recent";
         row.dataset.filename = name;
-        row.innerHTML = `<span class="menu-check"></span><span class="menu-label">${index + 1} ${name}</span>`;
+        row.innerHTML = `<span class="menu-check"></span><span class="menu-label">${index + 1} ${escapeHtml(name)}</span>`;
         frag.appendChild(row);
       });
       return frag;
