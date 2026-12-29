@@ -39,6 +39,10 @@ Silos 由来の INI 形式 `.spj` は **ここには置かない** です。例�
 
 再生成: `python3 scripts/seed_spj_from_examples.py`
 
+## `verilog_sources/` との関係
+
+保存の正は `.spj` + `verilog_sources/<プロジェクト名>/` です。リポジトリには **課題サンプル RTL だけ** を追跡し、開発時の UI 保存やテスト汚染用ディレクトリは `.gitignore` で除外します（新規サンプルを追加するときは allowlist も更新）。
+
 ## 例フォルダとの関係
 
 - **`.v` ソース**: `examples/examples/`（ツールバー「例」や手動 Open）
