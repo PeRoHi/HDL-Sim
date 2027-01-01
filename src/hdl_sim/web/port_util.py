@@ -13,9 +13,34 @@ from pathlib import Path
 from typing import Callable
 
 DEFAULT_UI_PORT = 8765
+_ASCII_DIGITS = frozenset("0123456789")
 
 # Command-line tokens that identify this app (dev Python or frozen exe).
 _OURS_TOKENS = ("python", "hdl-sim", "hdl_sim", "hdlsim")
+
+
+def parse_ascii_port(raw: str) -> int:
+    """Parse a listen/UI port: ASCII digits only, exact decimal, no leading zeros."""
+
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("invalid listen port")
+    if any(ch not in _ASCII_DIGITS for ch in raw):
+        raise ValueError("invalid listen port")
+    if len(raw) > 1 and raw[0] == "0":
+        raise ValueError("invalid listen port")
+    port = int(raw)
+    if raw != str(port) or not (1 <= port <= 65535):
+        raise ValueError("invalid listen port")
+    return port
+
+
+def ascii_port_digits(raw: str) -> int | None:
+    """Return the port when *raw* is an exact ASCII decimal, else None."""
+
+    try:
+        return parse_ascii_port(raw)
+    except ValueError:
+        return None
 
 
 def port_is_free(host: str, port: int) -> bool:
@@ -29,13 +54,15 @@ def port_is_free(host: str, port: int) -> bool:
 
 
 def parse_pid(raw: str) -> int | None:
-    """Accept only a positive integer written as digits (no sign, no spaces)."""
+    """Accept only a positive PID as exact ASCII decimal (no Unicode digits, no leading zeros)."""
 
     text = str(raw).strip()
-    if not text.isdigit():
+    if not text or any(ch not in _ASCII_DIGITS for ch in text):
+        return None
+    if len(text) > 1 and text[0] == "0":
         return None
     pid = int(text)
-    if pid <= 0:
+    if text != str(pid) or pid <= 0:
         return None
     return pid
 
@@ -55,15 +82,12 @@ def local_listen_port(local: str) -> int | None:
         if end < 0:
             return None
         rest = text[end + 1 :]
-        if rest.startswith(":") and rest[1:].isdigit():
-            return int(rest[1:])
+        if rest.startswith(":"):
+            return ascii_port_digits(rest[1:])
         return None
     if ":" not in text:
         return None
-    port_s = text.rsplit(":", 1)[-1]
-    if not port_s.isdigit():
-        return None
-    return int(port_s)
+    return ascii_port_digits(text.rsplit(":", 1)[-1])
 
 
 def parse_netstat_listening_pids(stdout: str, port: int) -> list[int]:
@@ -97,6 +121,7 @@ def _listener_pids_windows(port: int) -> list[int]:
             capture_output=True,
             text=True,
             check=False,
+            shell=False,
         )
     except OSError:
         return []
@@ -109,7 +134,7 @@ def _listener_pids_unix(port: int) -> list[int]:
         ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN"],
     ):
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, shell=False)
         except OSError:
             continue
         pids: set[int] = set()
@@ -152,6 +177,7 @@ def pid_looks_like_python(pid: int) -> bool:
                 capture_output=True,
                 text=True,
                 check=False,
+                shell=False,
             )
         except OSError:
             return False
@@ -167,6 +193,7 @@ def pid_looks_like_python(pid: int) -> bool:
             capture_output=True,
             text=True,
             check=False,
+            shell=False,
         )
     except OSError:
         return False
@@ -183,6 +210,7 @@ def kill_pid(pid: int) -> bool:
                 capture_output=True,
                 text=True,
                 check=False,
+                shell=False,
             )
             return proc.returncode == 0
         import os
@@ -238,12 +266,28 @@ def ensure_default_port(
     )
 
 
+def _no_redirect_opener() -> urllib.request.OpenerDirector:
+    """Opener without HTTPRedirectHandler (local health must not follow 3xx)."""
+
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    )
+
+
 def probe_hdl_sim_url(host: str, port: int, *, timeout: float = 0.8) -> dict | None:
+    """Probe loopback UI health. Only HTTP 200 counts; redirects are not followed."""
+
     url = f"http://{host}:{port}/api/ui-info"
+    request = urllib.request.Request(url, method="GET")
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with _no_redirect_opener().open(request, timeout=timeout) as resp:
+            if resp.getcode() != 200:
+                return None
             return json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
         return None
 
 

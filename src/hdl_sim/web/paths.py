@@ -6,6 +6,14 @@ import os
 import sys
 from pathlib import Path
 
+from hdl_sim.path_jail import atomic_write_text as _atomic_write_text
+
+
+def atomic_write_text(path: Path, text: str, *, encoding: str = "utf-8") -> None:
+    """Write *text* via tmp+fsync+replace (see ``path_safety.atomic_write_text``)."""
+
+    _atomic_write_text(path, text, encoding=encoding)
+
 
 def install_dir() -> Path:
     """Directory containing the app executable (frozen) or repo root (dev)."""

@@ -58,6 +58,11 @@ let editor = null;
 const fileEditors = new Map();
 const mdiWindows = new Map();
 let mdiZ = 10;
+const MDI_ZOOM_KEY = "hdl-sim-mdi-zoom";
+const MDI_ZOOM_MIN = 50;
+const MDI_ZOOM_MAX = 200;
+const MDI_ZOOM_STEP = 10;
+let mdiZoomPercent = 100;
 let lastWaveform = null;
 let lastWaveformFull = null;
 let lastTopModule = "";
@@ -328,6 +333,99 @@ function mdiCanvas() {
   return $("mdi-canvas");
 }
 
+// .mdi-canvas is a fixed 2400x1600 pannable surface (see app.css), much
+// bigger than any real window. Positioning new/tiled windows against its
+// full size (instead of the visible, scrolled .mdi-desktop viewport) can
+// place them far outside what the user can currently see without panning.
+function mdiViewport() {
+  const desktop = $("mdi-desktop");
+  const zoom = mdiZoomPercent / 100;
+  // The desktop can measure 0x0 for a moment before first layout (e.g. the
+  // tab/pane isn't visible yet when this runs). Fall back to the window
+  // size rather than a floor so small-window math doesn't wrongly kick in.
+  const fallbackW = window.innerWidth || 1280;
+  const fallbackH = window.innerHeight || 720;
+  if (!desktop || desktop.clientWidth === 0 || desktop.clientHeight === 0) {
+    return { originX: 0, originY: 0, width: fallbackW / zoom, height: fallbackH / zoom };
+  }
+  // desktop.clientWidth/scrollLeft are real screen pixels; window positions
+  // (style.left/top/width/height) are set in #mdi-canvas's own coordinate
+  // space, which CSS `zoom` scales for rendering — convert real px back to
+  // that local space so windows land where they visually appear to be.
+  return {
+    originX: desktop.scrollLeft / zoom,
+    originY: desktop.scrollTop / zoom,
+    width: desktop.clientWidth / zoom,
+    height: desktop.clientHeight / zoom,
+  };
+}
+
+// Where a brand-new window should first appear: centered in the visible
+// viewport (not pinned near the top-left corner). Cascades still offset
+// down-right from this point per window, matching familiar desktop
+// "new window nudges over" behavior — just anchored to the middle instead
+// of a corner.
+function mdiCenteredStart(width, height) {
+  const { originX, originY, width: viewW, height: viewH } = mdiViewport();
+  return {
+    x: originX + Math.max(16, Math.floor((viewW - width) / 2)),
+    y: originY + Math.max(16, Math.floor((viewH - height) / 2)),
+  };
+}
+
+// Zoom scales how the whole MDI workspace is *displayed* (CSS `zoom` on
+// #mdi-canvas) — it never touches any window's own left/top/width/height.
+// CSS `zoom` (unlike transform: scale()) also grows/shrinks the canvas's
+// layout size as its scroll container sees it, so .mdi-desktop's native
+// scrollbars keep covering the whole zoomed workspace for free.
+function setMdiZoom(percent) {
+  const clamped = Math.max(MDI_ZOOM_MIN, Math.min(MDI_ZOOM_MAX, Math.round(percent)));
+  if (clamped === mdiZoomPercent) return;
+  const desktop = $("mdi-desktop");
+  const canvas = mdiCanvas();
+  const oldZoom = mdiZoomPercent / 100;
+  // Keep the same point of the canvas centered under the viewport instead
+  // of drifting toward the top-left as the content grows/shrinks around it.
+  let centerLocalX = null;
+  let centerLocalY = null;
+  if (desktop && desktop.clientWidth > 0 && desktop.clientHeight > 0) {
+    centerLocalX = (desktop.scrollLeft + desktop.clientWidth / 2) / oldZoom;
+    centerLocalY = (desktop.scrollTop + desktop.clientHeight / 2) / oldZoom;
+  }
+
+  mdiZoomPercent = clamped;
+  if (canvas) canvas.style.zoom = String(clamped / 100);
+  const label = $("btn-mdi-zoom-reset");
+  if (label) label.textContent = `${clamped}%`;
+
+  if (desktop && centerLocalX !== null) {
+    const newZoom = clamped / 100;
+    desktop.scrollLeft = centerLocalX * newZoom - desktop.clientWidth / 2;
+    desktop.scrollTop = centerLocalY * newZoom - desktop.clientHeight / 2;
+  }
+  try {
+    localStorage.setItem(MDI_ZOOM_KEY, String(clamped));
+  } catch {
+    /* storage unavailable (private mode etc.) — zoom just won't persist */
+  }
+}
+
+function loadMdiZoom() {
+  let saved = 100;
+  try {
+    const raw = localStorage.getItem(MDI_ZOOM_KEY);
+    if (raw) saved = Number(raw);
+  } catch {
+    /* storage unavailable */
+  }
+  if (!Number.isFinite(saved)) saved = 100;
+  mdiZoomPercent = Math.max(MDI_ZOOM_MIN, Math.min(MDI_ZOOM_MAX, saved));
+  const canvas = mdiCanvas();
+  if (canvas) canvas.style.zoom = String(mdiZoomPercent / 100);
+  const label = $("btn-mdi-zoom-reset");
+  if (label) label.textContent = `${mdiZoomPercent}%`;
+}
+
 function bringMdiToFront(win) {
   if (!win) return;
   mdiZ += 1;
@@ -440,8 +538,11 @@ function attachMdiTitlebar(win, id, titlebar) {
   });
   titlebar.addEventListener("pointermove", (e) => {
     if (!dragging) return;
-    win.style.left = `${Math.max(0, startLeft + e.clientX - startX)}px`;
-    win.style.top = `${Math.max(0, startTop + e.clientY - startY)}px`;
+    // Pointer coordinates are real screen pixels; win.style.left/top are in
+    // #mdi-canvas's local (pre-zoom) space, so convert the drag delta.
+    const zoom = mdiZoomPercent / 100;
+    win.style.left = `${Math.max(0, startLeft + (e.clientX - startX) / zoom)}px`;
+    win.style.top = `${Math.max(0, startTop + (e.clientY - startY) / zoom)}px`;
   });
   titlebar.addEventListener("pointerup", (e) => {
     if (!dragging) return;
@@ -630,10 +731,19 @@ function initMdiPan() {
 }
 
 function tileFileWindows() {
+  const start = mdiCenteredStart(560, 390);
   let index = 0;
   for (const path of fileStore.keys()) {
-    openFile(path, { focus: index === 0, x: 36 + index * 34, y: 32 + index * 34 });
+    openFile(path, { focus: index === 0, x: start.x + index * 34, y: start.y + index * 34 });
     index += 1;
+  }
+  // Multiple files (opening a project/.spj) keep the classic cascade —
+  // auto-tiling them into a grid on every load looked unnervingly rigid.
+  // A single file (first boot / a fresh default file) has nothing to
+  // cascade against, so fill the workspace instead of sitting small in
+  // the corner.
+  if (fileStore.size === 1) {
+    windowTile();
   }
 }
 
@@ -1053,30 +1163,30 @@ function getWindowFileList() {
 }
 
 function windowCascade() {
+  const { originX, originY } = mdiViewport();
   let i = 0;
   for (const [, win] of mdiWindows) {
     if (win.hidden) continue;
-    win.style.left = `${36 + i * 28}px`;
-    win.style.top = `${32 + i * 28}px`;
+    win.style.left = `${originX + 36 + i * 28}px`;
+    win.style.top = `${originY + 32 + i * 28}px`;
     i += 1;
   }
 }
 
 function windowTile() {
-  const canvas = mdiCanvas();
-  if (!canvas) return;
   const visible = [...mdiWindows.entries()].filter(([, w]) => !w.hidden);
   const n = visible.length;
   if (!n) return;
+  const { originX, originY, width, height } = mdiViewport();
   const cols = Math.ceil(Math.sqrt(n));
   const pad = 8;
-  const cellW = Math.max(280, Math.floor((canvas.clientWidth - pad * (cols + 1)) / cols));
-  const cellH = Math.max(180, Math.floor((canvas.clientHeight - pad * 2) / Math.ceil(n / cols)));
+  const cellW = Math.max(280, Math.floor((width - pad * (cols + 1)) / cols));
+  const cellH = Math.max(180, Math.floor((height - pad * 2) / Math.ceil(n / cols)));
   visible.forEach(([, win], index) => {
     const col = index % cols;
     const row = Math.floor(index / cols);
-    win.style.left = `${pad + col * (cellW + pad)}px`;
-    win.style.top = `${pad + row * (cellH + pad)}px`;
+    win.style.left = `${originX + pad + col * (cellW + pad)}px`;
+    win.style.top = `${originY + pad + row * (cellH + pad)}px`;
     win.style.width = `${cellW}px`;
     win.style.height = `${cellH}px`;
     win.querySelector(".mdi-body")?.firstElementChild?.dispatchEvent(new Event("resize"));
@@ -1279,8 +1389,17 @@ function renderEditorTabs() {
     tab.className = "editor-tab" + (path === activeFile ? " active" : "");
     tab.setAttribute("role", "tab");
     tab.dataset.path = path;
-    tab.innerHTML = `<span class="label">${path}</span>` +
-      (fileStore.size > 1 ? `<span class="close" data-close="${path}">×</span>` : "");
+    const label = document.createElement("span");
+    label.className = "label";
+    label.textContent = path;
+    tab.appendChild(label);
+    if (fileStore.size > 1) {
+      const close = document.createElement("span");
+      close.className = "close";
+      close.dataset.close = path;
+      close.textContent = "×";
+      tab.appendChild(close);
+    }
     tab.addEventListener("click", (e) => {
       if (e.target.classList.contains("close")) {
         closeFile(e.target.dataset.close);
@@ -1444,9 +1563,10 @@ function openFile(path, options = {}) {
   const entry = fileStore.get(path);
   const id = fileWindowId(path);
   const index = [...fileStore.keys()].indexOf(path);
+  const start = mdiCenteredStart(560, 390);
   const win = createMdiWindow(id, path, {
-    x: options.x ?? 40 + Math.max(index, 0) * 28,
-    y: options.y ?? 38 + Math.max(index, 0) * 28,
+    x: options.x ?? start.x + Math.max(index, 0) * 28,
+    y: options.y ?? start.y + Math.max(index, 0) * 28,
     width: 560,
     height: 390,
     bodyClass: "mdi-editor",
@@ -1922,9 +2042,10 @@ function highlightSignal(name) {
 }
 
 function createOutputWindow() {
+  const start = mdiCenteredStart(640, 250);
   const win = createMdiWindow("output", "Output", {
-    x: 70,
-    y: 330,
+    x: start.x,
+    y: start.y,
     width: 640,
     height: 250,
     bodyClass: "mdi-output",
@@ -1943,11 +2064,20 @@ function createOutputWindow() {
 }
 
 function createWaveformWindow() {
+  // Size/position relative to the visible .mdi-desktop viewport, not the
+  // fixed 2400x1600 .mdi-canvas — a fixed x:760/width:720 (or sizing against
+  // the full canvas) placed the waveform mostly or entirely outside what
+  // the user can see without panning.
+  const { originX, originY, width: viewW, height: viewH } = mdiViewport();
+  const width = Math.max(480, Math.min(900, Math.floor(viewW * 0.55)));
+  const height = Math.max(280, Math.min(560, Math.floor(viewH * 0.6)));
+  const x = originX + Math.max(16, viewW - width - 16);
+  const y = originY + Math.min(80, Math.max(16, viewH - height - 16));
   const win = createMdiWindow("waveform", "Waveform", {
-    x: 760,
-    y: 80,
-    width: 720,
-    height: 360,
+    x,
+    y,
+    width,
+    height,
     bodyClass: "mdi-waveform",
     show: waveformVisible,
   });
@@ -2096,6 +2226,27 @@ function setWaveZoom(nextZoom) {
 
 /* ── API ── */
 
+function formatClientError(detail, status) {
+  if (typeof detail === "string") {
+    const text = detail.trim();
+    if (!text) return `HTTP ${status}`;
+    if (/errno|traceback|[/\\](?:home|tmp|var|etc|usr|Users|workspace)[/\\]|[A-Za-z]:[\\/]/i.test(text)) {
+      return "request failed";
+    }
+    return text;
+  }
+  if (Array.isArray(detail)) {
+    const parts = detail.map((item) => formatClientError(item, status)).filter((p) => p && p !== "request failed");
+    return parts[0] || "invalid request";
+  }
+  if (detail && typeof detail === "object") {
+    if (typeof detail.msg === "string") return formatClientError(detail.msg, status);
+    if (typeof detail.error === "string") return formatClientError(detail.error, status);
+    return "invalid request";
+  }
+  return `HTTP ${status}`;
+}
+
 async function api(path, body, signal, method) {
   const init = { signal };
   if (body !== undefined && body !== null) {
@@ -2114,7 +2265,7 @@ async function api(path, body, signal, method) {
   }
   if (!res.ok) {
     const detail = data?.detail ?? data?.error ?? `HTTP ${res.status}`;
-    const message = typeof detail === "string" ? detail : JSON.stringify(detail);
+    const message = formatClientError(detail, res.status);
     const err = new Error(message);
     err.status = res.status;
     err.data = data;
@@ -2404,6 +2555,9 @@ function bindUi() {
   $("btn-wave-toggle").addEventListener("click", () => toggleWaveform());
   $("btn-wave-close")?.addEventListener("click", () => toggleWaveform(false));
   $("btn-wave-fit")?.addEventListener("click", fitWaveform);
+  $("btn-mdi-zoom-out")?.addEventListener("click", () => setMdiZoom(mdiZoomPercent - MDI_ZOOM_STEP));
+  $("btn-mdi-zoom-in")?.addEventListener("click", () => setMdiZoom(mdiZoomPercent + MDI_ZOOM_STEP));
+  $("btn-mdi-zoom-reset")?.addEventListener("click", () => setMdiZoom(100));
   $("btn-open-files").addEventListener("click", () => openFilePicker());
   $("btn-new-file").addEventListener("click", () => addFileInFolder(workspaceTree?.getContextFolder() || ""));
   $("btn-delete-file").addEventListener("click", () => deleteFile());
@@ -2719,6 +2873,7 @@ async function verifyUiBuild() {
 initFiles();
 initSplits();
 bindUi();
+loadMdiZoom();
 initMdiPan();
 initMonaco();
 

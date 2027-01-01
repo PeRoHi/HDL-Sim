@@ -6,12 +6,14 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from hdl_sim.path_jail import join_under, nested_unquote, normalize_relpath
+
 _COMMENT_BLOCK = re.compile(r"/\*.*?\*/", re.DOTALL)
 _COMMENT_LINE = re.compile(r"//.*?$", re.MULTILINE)
 _DEFINE = re.compile(r"`define\s+(\w+)\s+([^\n]+)")
 _UNDEF = re.compile(r"`undef\s+(\w+)\s*")
 _TIMESCALE = re.compile(r"`timescale\s+(\S+)\s*/\s*(\S+)\s*")
-_DIRECTIVE_LINE = re.compile(r"^\s*`(disable_codecoverage|enable_codecoverage|celldefine|endcelldefine)\b.*$")
+_DIRECTIVE_LINE = re.compile(r"^\s*`(disable_codecoverage|enable_codecoverage|celldefine|endcelldefine)\b.*$", re.MULTILINE)
 _IFDEF = re.compile(r"^\s*`ifdef\s+(\w+)")
 _IFNDEF = re.compile(r"^\s*`ifndef\s+(\w+)")
 _ELSE = re.compile(r"^\s*`else\b")
@@ -56,12 +58,8 @@ def preprocess(source: str, *, extra_defines: dict[str, str] | None = None) -> P
     cleaned = _TIMESCALE.sub(_blank_keep_newlines, cleaned)
     cleaned = _DEFINE.sub(_blank_keep_newlines, cleaned)
     cleaned = _UNDEF.sub(_blank_keep_newlines, cleaned)
-    cleaned = re.sub(
-        r"^\s*`(disable_codecoverage|enable_codecoverage|celldefine|endcelldefine)\b.*$",
-        "",
-        cleaned,
-        flags=re.MULTILINE,
-    )
+    # `^\s*` can span blank lines before the directive; keep those newlines too.
+    cleaned = _DIRECTIVE_LINE.sub(_blank_keep_newlines, cleaned)
     cleaned = apply_defines(cleaned, defines)
     return PreprocessResult(source=cleaned.rstrip(), timescale=timescale, defines=defines)
 
@@ -161,12 +159,17 @@ def expand_includes(
 
     def replace(match: re.Match[str]) -> str:
         include_name = match.group(1)
+        try:
+            safe_name = normalize_relpath(nested_unquote(include_name))
+        except ValueError:
+            raise FileNotFoundError("unable to find include file") from None
         for directory in search_paths:
-            candidate = (directory / include_name).resolve()
-            root = Path(directory).resolve()
-            if candidate != root and root not in candidate.parents:
+            root = Path(directory)
+            try:
+                candidate = join_under(root, safe_name)
+            except ValueError:
                 continue
-            if not candidate.is_file():
+            if not candidate.is_file() or candidate.is_symlink():
                 continue
             if candidate in seen:
                 return ""
@@ -181,8 +184,7 @@ def expand_includes(
                 _seen=seen,
             )
             return nested + "\n"
-        msg = f"unable to find include file: {include_name}"
-        raise FileNotFoundError(msg)
+        raise FileNotFoundError("unable to find include file")
 
     return _INCLUDE.sub(replace, source)
 

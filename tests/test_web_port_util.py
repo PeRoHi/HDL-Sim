@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from hdl_sim.web.port_util import (
     command_looks_like_ours,
     ensure_default_port,
     local_listen_port,
+    parse_ascii_port,
     parse_netstat_listening_pids,
     parse_pid,
     pid_looks_like_python,
@@ -47,6 +50,9 @@ def test_parse_pid_digits_only() -> None:
     assert parse_pid("+12") is None
     assert parse_pid("12a") is None
     assert parse_pid("") is None
+    assert parse_pid("01234") is None
+    assert parse_pid("１２３４") is None
+    assert parse_pid("\u0661\u0662\u0663") is None
 
 
 def test_local_listen_port_is_exact() -> None:
@@ -56,6 +62,22 @@ def test_local_listen_port_is_exact() -> None:
     assert local_listen_port("[::]:18765") == 18765
     assert local_listen_port("127.0.0.1:8765") != 18765
     assert local_listen_port("not-a-port") is None
+    assert local_listen_port("127.0.0.1:08765") is None
+    assert local_listen_port("127.0.0.1:８７６５") is None
+
+
+def test_parse_ascii_port_rejects_leading_zeros_and_fallback() -> None:
+    assert parse_ascii_port("8765") == 8765
+    with pytest.raises(ValueError, match="invalid listen port"):
+        parse_ascii_port("08765")
+    with pytest.raises(ValueError, match="invalid listen port"):
+        parse_ascii_port("８７６５")
+    with pytest.raises(ValueError, match="invalid listen port"):
+        parse_ascii_port("8765 ")
+    with pytest.raises(ValueError, match="invalid listen port"):
+        parse_ascii_port("notaport")
+    with pytest.raises(ValueError, match="invalid listen port"):
+        parse_ascii_port("0")
 
 
 def test_netstat_does_not_match_suffix_port() -> None:
@@ -93,6 +115,67 @@ def test_pid_looks_like_python_fail_closed_on_proc_error(monkeypatch) -> None:
     assert pid_looks_like_python(99999) is False
 
 
+def test_subprocess_calls_set_shell_false() -> None:
+    import inspect
+
+    from hdl_sim.web import port_util
+
+    source = inspect.getsource(port_util)
+    assert "shell=False" in source
+    assert source.count("shell=False") >= 4
+
+
 def test_pid_looks_like_python_rejects_non_positive() -> None:
     assert pid_looks_like_python(0) is False
     assert pid_looks_like_python(-3) is False
+
+
+def test_probe_hdl_sim_url_does_not_follow_redirect(monkeypatch) -> None:
+    """A 302 on the listen port must not count as a healthy HDL-Sim UI."""
+
+    import io
+    import json
+    from email.message import Message
+
+    import urllib.error
+    import urllib.request
+
+    from hdl_sim.web.port_util import probe_hdl_sim_url
+
+    class _FakeResp:
+        def __init__(self, code: int, body: bytes = b""):
+            self._code = code
+            self._body = body
+            self.headers = Message()
+
+        def getcode(self) -> int:
+            return self._code
+
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    class _RedirectOpener:
+        def open(self, _req, timeout=None):  # noqa: ANN001
+            raise urllib.error.HTTPError(
+                "http://127.0.0.1:8765/api/ui-info",
+                302,
+                "Found",
+                Message(),
+                io.BytesIO(b""),
+            )
+
+    monkeypatch.setattr("hdl_sim.web.port_util._no_redirect_opener", lambda: _RedirectOpener())
+    assert probe_hdl_sim_url("127.0.0.1", 8765) is None
+
+    class _OkOpener:
+        def open(self, _req, timeout=None):  # noqa: ANN001
+            return _FakeResp(200, json.dumps({"version": "1.1.0"}).encode("utf-8"))
+
+    monkeypatch.setattr("hdl_sim.web.port_util._no_redirect_opener", lambda: _OkOpener())
+    assert probe_hdl_sim_url("127.0.0.1", 8765) == {"version": "1.1.0"}
